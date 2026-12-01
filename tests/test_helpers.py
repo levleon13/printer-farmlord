@@ -87,6 +87,35 @@ def main():
         times.append(waits[0] if waits else None)
     ok &= check("preview: retries after 1 min, 5 min, 30 min, then stops", times == [61, 301, 1801, None])
 
+    # camera-warning auto-resume: alerts that were already active while the job printed don't block it
+    from farmlord import alerts as al
+    sent = []
+    al.do_print_control = lambda action: sent.append(action) or "ok"
+    al.STANDBY = False
+    core.jsave(al.CONFIG, {"name": "Bench-H2S"})
+    al.STATUS.update(mqtt="connected", since=core.now() - 600)
+    al.MQTT.update(client=object(), topic_req="t")
+    cover, door = {"attr": 0x03009700, "code": 0x00030001}, {"attr": 0x0300C000, "code": 0x00010003}
+    fresh = {"attr": 0x0300C100, "code": 0x00010001}
+    def tick(state, hms, job="1|100|Part", err=0):
+        t = core.now(); jid, started, name = job.split("|")
+        core.jsave(al.STATE, {"t": t, "print_state_t": t, "print_error_t": t, "print_state": state, "print_error": err,
+                              "hms": hms, "job_id": jid, "job_started": started, "print_name": name})
+        al.camera_resume_tick()
+    def pause_and_wait(hms, job="1|100|Part"):
+        sent.clear(); core.jsave(al.CAMERA_RESUME, {})
+        tick("PAUSE", hms, job, al.CAMERA_INIT_ERROR)                        # first sighting
+        rec = core.jload(al.CAMERA_RESUME, {})
+        if rec.get("first_seen"): rec["first_seen"] -= 10; core.jsave(al.CAMERA_RESUME, rec)
+        tick("PAUSE", hms, job, al.CAMERA_INIT_ERROR)
+        return list(sent)
+    tick("RUNNING", [cover, door])
+    ok &= check("camera resume: fatal alert already present while printing is ignored", pause_and_wait([cover, door]) == ["resume"])
+    ok &= check("camera resume: a fatal alert new at the pause still stops it", pause_and_wait([cover, door, fresh]) == [])
+    ok &= check("camera resume: alerts seen in a previous job don't carry over", pause_and_wait([cover, door], job="2|200|Next") == [])
+    tick("RUNNING", [])
+    ok &= check("camera resume: no alerts still resumes", pause_and_wait([], job="3|300|Clean") == ["resume"])
+
     print("all passed" if ok else "FAILED")
     sys.exit(0 if ok else 1)
 
