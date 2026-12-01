@@ -16,6 +16,16 @@ CAMERA_RESUME = P("camera_resume.json")
 
 CAMERA_WARNING_HOLD = 45
 
+CAMERA_KNOWN_HMS = P("camera_resume_known_hms.json")   # alerts already active while this job was printing
+
+
+def _hms_key(h):
+    return f"{int(h.get('attr') or 0):08X}_{int(h.get('code') or 0):08X}"
+
+
+def _job_key(st):
+    return f"{st.get('job_id') or ''}|{st.get('job_started') or ''}|{st.get('print_name') or ''}"
+
 def camera_warning_status():
     """Keep a short-lived visual record after a camera-only pause clears."""
     record = jload(CAMERA_RESUME, {}) or {}
@@ -31,6 +41,14 @@ def camera_resume_tick():
     code = int(st.get("print_error") or 0)
     state = st.get("print_state")
     record = jload(CAMERA_RESUME, {})
+    if state == "RUNNING":
+        # Alerts the printer keeps printing through (for example an open top cover or a stuck vent
+        # door) did not cause a later pause, so they must not block resuming from the camera warning.
+        known = jload(CAMERA_KNOWN_HMS, {}) or {}
+        keys = set(known.get("keys") or []) if known.get("job") == _job_key(st) else set()
+        try: keys |= {_hms_key(h) for h in st.get("hms") or []}
+        except (TypeError, ValueError, AttributeError): pass
+        jsave_changed(CAMERA_KNOWN_HMS, {"job": _job_key(st), "keys": sorted(keys)})
     if state == "RUNNING" or (state in ("IDLE", "FINISH") and code != CAMERA_INIT_ERROR):
         if record and not record.get("resolved_at"):
             record["resolved_at"] = now()
@@ -43,9 +61,14 @@ def camera_resume_tick():
     connected = STATUS.get("since", 0)
     if any(not connected <= st.get(k, 0) <= now() or now() - st.get(k, 0) > 120
            for k in ("t", "print_state_t", "print_error_t")): return
+    known = jload(CAMERA_KNOWN_HMS, {}) or {}
+    known = set(known.get("keys") or []) if known.get("job") == _job_key(st) else set()
+    ignored = []
     for h in st.get("hms") or []:
         try:
-            if hms_needs_person(h.get("attr"), h.get("code")): return
+            if not hms_needs_person(h.get("attr"), h.get("code")): continue
+            if _hms_key(h) not in known: return          # new at the pause: a person should look
+            ignored.append(_hms_key(h))
         except (TypeError, ValueError, AttributeError): return
     if not record or record.get("resolved_at"):
         jsave(CAMERA_RESUME, {"first_seen": now(), "attempts": 0})
@@ -60,7 +83,8 @@ def camera_resume_tick():
     try:
         result = do_print_control("resume")
         append(EVENTS, dict(t=now(), time=iso(), kind="AUTO_CAMERA_RESUME",
-                            msg=f"H2S camera warning 0500_8092: automatic resume attempt {attempt}/2 ({result})"))
+                            msg=f"H2S camera warning 0500_8092: automatic resume attempt {attempt}/2 ({result})"
+                                + (f"; ignored alerts already active while printing: {', '.join(ignored)}" if ignored else "")))
     except Exception as exc:
         append(EVENTS, dict(t=now(), time=iso(), kind="AUTO_CAMERA_RESUME",
                             msg=f"H2S camera warning 0500_8092: automatic resume attempt {attempt}/2 failed ({exc})"))
@@ -160,6 +184,6 @@ def nozzle_resume_tick():
                         msg=f"Paused on {_code4(code)} ({side}): ignore and continue, attempt {tried[str(code)]}/2 ({result})"))
 
 
-__all__ = ['CAMERA_INIT_ERROR', 'CAMERA_RESUME', 'CAMERA_WARNING_HOLD', 'camera_warning_status', 'camera_resume_tick',
+__all__ = ['CAMERA_INIT_ERROR', 'CAMERA_RESUME', 'CAMERA_WARNING_HOLD', 'CAMERA_KNOWN_HMS', '_hms_key', '_job_key', 'camera_warning_status', 'camera_resume_tick',
            'PLATE_OFFSET_ERRORS', 'PLATE_OFFSET_HMS', 'PLATE_RESUME', 'plate_resume_tick', 'NOZZLE_MISMATCH_ERRORS',
            'AUTO_IGNORE_ERRORS', 'NOZZLE_RESUME', 'nozzle_resume_tick']
